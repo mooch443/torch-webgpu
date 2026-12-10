@@ -10,6 +10,8 @@
 
 See also the WebGPU benchmark paper: [Characterizing WebGPU Dispatch Overhead for LLM Inference Across Four GPU Vendors, Three Backends, and Three Browsers](https://arxiv.org/abs/2604.02344)
 
+The [static browser build](wasm/README.md) describes the Emscripten CMake target on this branch.
+
 ## Example: Tensors and models on WebGPU
 
 ```python

@@ -5,6 +5,7 @@
 
 #include <c10/util/Exception.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -15,6 +16,8 @@ namespace torch_webgpu::core
 {
     namespace
     {
+        double pipeline_build_ms = 0;
+
         std::unordered_map<std::string, Pipeline> &cache()
         {
             static auto *c = new std::unordered_map<std::string, Pipeline>();
@@ -41,6 +44,7 @@ namespace torch_webgpu::core
             maybe_dump(source, label);
             auto &ctx = Context::get();
             const auto &device = ctx.device();
+            const auto started = std::chrono::steady_clock::now();
 
             wgpu::ShaderSourceWGSL wgsl{};
             wgsl.code = wgpu::StringView{source.data(), source.size()};
@@ -66,6 +70,8 @@ namespace torch_webgpu::core
             };
             ctx.wait(device.PopErrorScope(wgpu::CallbackMode::WaitAnyOnly, collect));
             ctx.wait(device.PopErrorScope(wgpu::CallbackMode::WaitAnyOnly, collect));
+            pipeline_build_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started).count();
 
             if (!error.empty())
             {
@@ -102,6 +108,12 @@ namespace torch_webgpu::core
     {
         std::lock_guard<std::recursive_mutex> g(Context::get().mutex());
         return cache().size();
+    }
+
+    double pipeline_build_time_ms()
+    {
+        std::lock_guard<std::recursive_mutex> g(Context::get().mutex());
+        return pipeline_build_ms;
     }
 
     Grid grid_1d(uint64_t n, uint32_t workgroup_size)

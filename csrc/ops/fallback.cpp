@@ -7,12 +7,14 @@
 #include <ATen/native/CPUFallback.h>
 #include <torch/library.h>
 
+#include "core/stream.h"
 #include "ops/common.h"
+#include "ops/fallback.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <string>
-#include <unordered_set>
 
 namespace torch_webgpu::ops
 {
@@ -31,11 +33,29 @@ namespace torch_webgpu::ops
             static std::mutex m;
             return m;
         }
-        std::unordered_set<std::string> &seen()
+        std::unordered_map<std::string, FallbackStats> &seen()
         {
-            static auto *s = new std::unordered_set<std::string>();
+            static auto *s = new std::unordered_map<std::string, FallbackStats>();
             return *s;
         }
+
+        struct MeasureFallback
+        {
+            const std::string &key;
+            core::HostTransfers before = core::host_transfers();
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+
+            ~MeasureFallback()
+            {
+                const auto after = core::host_transfers();
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                std::lock_guard<std::mutex> g(seen_mutex());
+                auto &stats = seen().at(key);
+                stats.uploaded += after.uploaded - before.uploaded;
+                stats.downloaded += after.downloaded - before.downloaded;
+                stats.milliseconds += std::chrono::duration<double, std::milli>(elapsed).count();
+            }
+        };
     }
 
     namespace
@@ -82,33 +102,48 @@ namespace torch_webgpu::ops
                                     "' is not implemented for the webgpu device", reason,
                                     " and the CPU fallback is disabled (TORCH_WEBGPU_DISABLE_CPU_FALLBACK=1)");
         static const bool warn = env_flag("TORCH_WEBGPU_FALLBACK_WARN", true);
+        std::string key = name.name + (name.overload_name.empty() ? "" : "." + name.overload_name);
+        if (bad_dtype)
+            key += std::string("[") + c10::toString(*bad_dtype) + "]";
+        bool first;
         {
-            std::string key = name.name + (name.overload_name.empty() ? "" : "." + name.overload_name);
-            if (bad_dtype)
-                key += std::string("[") + c10::toString(*bad_dtype) + "]";
             std::lock_guard<std::mutex> g(seen_mutex());
-            if (seen().insert(key).second && warn)
+            auto [entry, inserted] = seen().try_emplace(key);
+            ++entry->second.calls;
+            first = inserted;
+        }
+        if (first && warn)
+        {
+            if (bad_dtype)
             {
-                if (bad_dtype)
-                {
-                    TORCH_WARN("torch_webgpu: '", name, "' runs on the CPU", reason,
-                               ". Set TORCH_WEBGPU_FALLBACK_WARN=0 to silence.");
-                }
-                else
-                {
-                    TORCH_WARN("torch_webgpu: '", key,
-                               "' is not natively supported on webgpu and falls back to the CPU. "
-                               "This may hurt performance. Set TORCH_WEBGPU_FALLBACK_WARN=0 to silence.");
-                }
+                TORCH_WARN("torch_webgpu: '", name, "' runs on the CPU", reason,
+                           ". Set TORCH_WEBGPU_FALLBACK_WARN=0 to silence.");
+            }
+            else
+            {
+                TORCH_WARN("torch_webgpu: '", key,
+                           "' is not natively supported on webgpu and falls back to the CPU. "
+                           "This may hurt performance. Set TORCH_WEBGPU_FALLBACK_WARN=0 to silence.");
             }
         }
-        at::native::cpu_fallback(op, stack);
+        MeasureFallback measure{key};
+        at::native::cpu_fallback(op, stack, /*error_on_views=*/true);
     }
 
     std::vector<std::string> fallback_ops_seen()
     {
         std::lock_guard<std::mutex> g(seen_mutex());
-        return {seen().begin(), seen().end()};
+        std::vector<std::string> keys;
+        keys.reserve(seen().size());
+        for (const auto &entry : seen())
+            keys.push_back(entry.first);
+        return keys;
+    }
+
+    std::unordered_map<std::string, FallbackStats> fallback_stats()
+    {
+        std::lock_guard<std::mutex> g(seen_mutex());
+        return seen();
     }
 
     TORCH_LIBRARY_IMPL(_, PrivateUse1, m)

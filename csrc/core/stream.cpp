@@ -4,6 +4,7 @@
 
 #include <c10/util/Exception.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -12,6 +13,8 @@ namespace torch_webgpu::core
 {
     namespace
     {
+        thread_local HostTransfers transfer_bytes;
+
         size_t env_size(const char *name, size_t def)
         {
             const char *v = std::getenv(name);
@@ -23,6 +26,8 @@ namespace torch_webgpu::core
 
         uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
     }
+
+    HostTransfers host_transfers() { return transfer_bytes; }
 
     Stream &Stream::get()
     {
@@ -168,15 +173,35 @@ namespace torch_webgpu::core
     void Stream::copy_buffer(const wgpu::Buffer &src, uint64_t src_offset, const wgpu::Buffer &dst,
                              uint64_t dst_offset, uint64_t size)
     {
-        if (size == 0)
+        const bool same_buffer = src.Get() == dst.Get();
+        if (size == 0 || (same_buffer && src_offset == dst_offset))
             return;
         TORCH_INTERNAL_ASSERT(src_offset % 4 == 0 && dst_offset % 4 == 0 && size % 4 == 0,
                               "copy_buffer requires 4-byte aligned offsets and size");
         auto &ctx = Context::get();
         std::lock_guard<std::recursive_mutex> g(ctx.mutex());
         end_pass();
-        encoder().CopyBufferToBuffer(src, src_offset, dst, dst_offset, size);
-        ++pending_commands_;
+        if (same_buffer)
+        {
+            // WebGPU forbids a direct copy within one buffer, including disjoint ranges.
+            if (!copy_scratch_ || copy_scratch_.GetSize() < size)
+            {
+                wgpu::BufferDescriptor desc{};
+                desc.label = "torch_webgpu same-buffer copy scratch";
+                desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+                desc.size = size;
+                copy_scratch_ = ctx.device().CreateBuffer(&desc);
+                TORCH_CHECK(copy_scratch_, "torch_webgpu: failed to allocate same-buffer copy scratch of ", size, " bytes");
+            }
+            encoder().CopyBufferToBuffer(src, src_offset, copy_scratch_, 0, size);
+            encoder().CopyBufferToBuffer(copy_scratch_, 0, dst, dst_offset, size);
+            pending_commands_ += 2;
+        }
+        else
+        {
+            encoder().CopyBufferToBuffer(src, src_offset, dst, dst_offset, size);
+            ++pending_commands_;
+        }
     }
 
     void Stream::write_buffer(const wgpu::Buffer &dst, uint64_t dst_offset, const void *data, uint64_t size)
@@ -189,6 +214,7 @@ namespace torch_webgpu::core
         std::lock_guard<std::recursive_mutex> g(ctx.mutex());
         // A staging buffer filled at creation time and copied inside the
         // encoder keeps the upload ordered with the recorded kernels.
+        const auto started = std::chrono::steady_clock::now();
         wgpu::BufferDescriptor desc{};
         desc.label = "torch_webgpu upload";
         desc.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::MapWrite;
@@ -203,6 +229,10 @@ namespace torch_webgpu::core
         end_pass();
         encoder().CopyBufferToBuffer(staging, 0, dst, dst_offset, size);
         ++pending_commands_;
+        transfer_bytes.uploaded += size;
+        total_transfers_.bytes.uploaded += size;
+        total_transfers_.upload_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
     }
 
     void Stream::read_buffer(const wgpu::Buffer &src, uint64_t src_offset, void *dst, uint64_t size)
@@ -211,6 +241,7 @@ namespace torch_webgpu::core
             return;
         auto &ctx = Context::get();
         std::lock_guard<std::recursive_mutex> g(ctx.mutex());
+        const auto started = std::chrono::steady_clock::now();
         uint64_t begin = src_offset / 4 * 4;
         uint64_t end = align_up(src_offset + size, 4);
         TORCH_INTERNAL_ASSERT(end <= src.GetSize(), "read_buffer out of bounds");
@@ -245,10 +276,14 @@ namespace torch_webgpu::core
         TORCH_CHECK(ok, "torch_webgpu: failed to map readback buffer: ", err);
         const uint8_t *mapped = static_cast<const uint8_t *>(staging.GetConstMappedRange(0, total));
         std::memcpy(dst, mapped + (src_offset - begin), size);
+        transfer_bytes.downloaded += size;
         uint32_t flag = 0;
         if (check_flag)
             std::memcpy(&flag, mapped + n, 4);
         staging.Unmap();
+        total_transfers_.bytes.downloaded += size;
+        total_transfers_.download_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
         if (check_flag)
         {
             error_flag_dirty_ = false;

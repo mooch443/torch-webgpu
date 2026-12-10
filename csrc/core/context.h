@@ -35,6 +35,8 @@ namespace torch_webgpu::core
         const wgpu::Queue &queue() const { return queue_; }
         const wgpu::Limits &limits() const { return limits_; }
         const DeviceInfo &info() const { return info_; }
+        double initialization_ms() const { return initialization_ms_; }
+        uint64_t completed_waits() const { return completed_waits_.load(std::memory_order_relaxed); }
 
         bool has_f16() const { return has_f16_; }
         bool has_subgroups() const { return has_subgroups_; }
@@ -56,7 +58,12 @@ namespace torch_webgpu::core
         bool device_lost() const { return device_lost_.load(); }
 
     private:
+#ifdef __EMSCRIPTEN__
+        Context() = default;
+        void initialize();
+#else
         Context();
+#endif
         Context(const Context &) = delete;
         Context &operator=(const Context &) = delete;
 
@@ -66,6 +73,8 @@ namespace torch_webgpu::core
         wgpu::Queue queue_;
         wgpu::Limits limits_{};
         DeviceInfo info_;
+        double initialization_ms_ = 0;
+        std::atomic<uint64_t> completed_waits_{0};
         bool has_f16_ = false;
         bool has_subgroups_ = false;
         bool has_timestamp_query_ = false;

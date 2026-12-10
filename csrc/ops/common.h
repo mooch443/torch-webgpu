@@ -9,6 +9,9 @@
 // For TensorIterator-based metas the meta object *is* the iterator.
 
 #include <ATen/ATen.h>
+#ifdef TORCH_WEBGPU_TORCH_2_7
+#include <ATen/NamedTensorUtils.h>
+#endif
 #include <ATen/TensorIterator.h>
 #include <ATen/Operators.h>
 #include <ATen/native/CPUFallback.h>
@@ -115,18 +118,40 @@ namespace torch_webgpu::ops
     struct Functional final : Meta
     {
         void set_output_strided(int64_t i, at::IntArrayRef sizes, at::IntArrayRef strides,
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                                at::TensorOptions options, at::DimnameList names) override
+#else
                                 at::TensorOptions options) override
+#endif
         {
             outputs_.at(i) = detail::create_out(sizes, strides, options);
+#ifdef TORCH_WEBGPU_TORCH_2_7
+            at::namedinference::propagate_names_if_nonempty(outputs_.at(i), names);
+#endif
             if constexpr (detail::is_iter<Meta>)
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                Meta::set_output_raw_strided(i, sizes, strides, options, names);
+#else
                 Meta::set_output_raw_strided(i, sizes, strides, options);
+#endif
         }
         void set_output_raw_strided(int64_t i, at::IntArrayRef sizes, at::IntArrayRef strides,
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                                    at::TensorOptions options, at::DimnameList names) override
+#else
                                     at::TensorOptions options) override
+#endif
         {
             outputs_.at(i) = detail::create_out(sizes, strides, options);
+#ifdef TORCH_WEBGPU_TORCH_2_7
+            at::namedinference::propagate_names_if_nonempty(outputs_.at(i), names);
+#endif
             if constexpr (detail::is_iter<Meta>)
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                Meta::set_output_raw_strided(i, sizes, strides, options, names);
+#else
                 Meta::set_output_raw_strided(i, sizes, strides, options);
+#endif
         }
         const at::Tensor &maybe_get_output(int64_t i) override { return outputs_.at(i); }
         std::array<at::Tensor, N> outputs_;
@@ -139,22 +164,44 @@ namespace torch_webgpu::ops
         explicit Out(Ts &...outs) : outputs_{std::ref(outs)...} {}
 
         void set_output_strided(int64_t i, at::IntArrayRef sizes, at::IntArrayRef strides,
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                                at::TensorOptions options, at::DimnameList names) override
+#else
                                 at::TensorOptions options) override
+#endif
         {
             const auto &out = outputs_.at(i).get();
             detail::resize_out(out, sizes, strides, options);
             auto proxy = detail::maybe_create_proxy(out, sizes, strides, options);
             if (proxy)
                 proxies_.at(i) = std::move(*proxy);
+#ifdef TORCH_WEBGPU_TORCH_2_7
+            at::namedinference::propagate_names_if_nonempty(outputs_.at(i).get(), names);
+#endif
             if constexpr (detail::is_iter<Meta>)
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                Meta::set_output_raw_strided(i, sizes, strides, options, names);
+#else
                 Meta::set_output_raw_strided(i, sizes, strides, options);
+#endif
         }
         void set_output_raw_strided(int64_t i, at::IntArrayRef sizes, at::IntArrayRef strides,
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                                    at::TensorOptions options, at::DimnameList names) override
+#else
                                     at::TensorOptions options) override
+#endif
         {
             detail::resize_out(outputs_.at(i).get(), sizes, strides, options);
+#ifdef TORCH_WEBGPU_TORCH_2_7
+            at::namedinference::propagate_names_if_nonempty(outputs_.at(i).get(), names);
+#endif
             if constexpr (detail::is_iter<Meta>)
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                Meta::set_output_raw_strided(i, sizes, strides, options, names);
+#else
                 Meta::set_output_raw_strided(i, sizes, strides, options);
+#endif
         }
         const at::Tensor &maybe_get_output(int64_t i) override
         {
@@ -178,22 +225,44 @@ namespace torch_webgpu::ops
         explicit Inplace(Ts &...outs) : outputs_{std::ref(outs)...} {}
 
         void set_output_strided(int64_t i, at::IntArrayRef sizes, at::IntArrayRef strides,
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                                at::TensorOptions options, at::DimnameList names) override
+#else
                                 at::TensorOptions options) override
+#endif
         {
             const auto &out = outputs_.at(i).get();
             detail::check_inplace(out, sizes, options);
             auto proxy = detail::maybe_create_proxy(out, sizes, strides, options);
             if (proxy)
                 proxies_.at(i) = std::move(*proxy);
+#ifdef TORCH_WEBGPU_TORCH_2_7
+            at::namedinference::propagate_names_if_nonempty(outputs_.at(i).get(), names);
+#endif
             if constexpr (detail::is_iter<Meta>)
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                Meta::set_output_raw_strided(i, sizes, strides, options, names);
+#else
                 Meta::set_output_raw_strided(i, sizes, strides, options);
+#endif
         }
         void set_output_raw_strided(int64_t i, at::IntArrayRef sizes, at::IntArrayRef strides,
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                                    at::TensorOptions options, at::DimnameList names) override
+#else
                                     at::TensorOptions options) override
+#endif
         {
             detail::check_inplace(outputs_.at(i).get(), sizes, options);
+#ifdef TORCH_WEBGPU_TORCH_2_7
+            at::namedinference::propagate_names_if_nonempty(outputs_.at(i).get(), names);
+#endif
             if constexpr (detail::is_iter<Meta>)
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                Meta::set_output_raw_strided(i, sizes, strides, options, names);
+#else
                 Meta::set_output_raw_strided(i, sizes, strides, options);
+#endif
         }
         const at::Tensor &maybe_get_output(int64_t i) override
         {

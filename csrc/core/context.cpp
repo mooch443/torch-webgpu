@@ -1,8 +1,12 @@
 #include "core/context.h"
 
 #include <c10/util/Exception.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten/threading.h>
+#endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -28,6 +32,7 @@ namespace torch_webgpu::core
             return s;
         }
 
+#ifndef __EMSCRIPTEN__
         std::vector<std::string> split_csv(const char *s)
         {
             std::vector<std::string> out;
@@ -42,6 +47,8 @@ namespace torch_webgpu::core
             }
             return out;
         }
+
+#endif
 
         const char *backend_name(wgpu::BackendType t)
         {
@@ -115,18 +122,42 @@ namespace torch_webgpu::core
 
     Context &Context::get()
     {
+#ifdef __EMSCRIPTEN__
+        TORCH_CHECK(!emscripten_is_main_runtime_thread(), "torch_webgpu: initialization requires a Wasm pthread");
+        // Callbacks keep their Context address after a device initialization failure.
+        static const auto state = []() -> std::pair<Context *, std::exception_ptr>
+        {
+            auto *ctx = new Context();
+            try
+            {
+                ctx->initialize();
+                return {ctx, {}};
+            }
+            catch (...)
+            {
+                ctx->queue_ = nullptr;
+                ctx->device_ = nullptr;
+                ctx->adapter_ = nullptr;
+                ctx->instance_ = nullptr;
+                return {nullptr, std::current_exception()};
+            }
+        }();
+        if (state.second)
+            std::rethrow_exception(state.second);
+        return *state.first;
+#else
         // Intentionally leaked: Dawn objects must not be destroyed during
         // static destruction (the driver may already be gone at that point).
         static Context *ctx = new Context();
         return *ctx;
+#endif
     }
 
     bool is_available()
     {
         try
         {
-            Context::get();
-            return true;
+            return !Context::get().device_lost();
         }
         catch (const std::exception &)
         {
@@ -134,13 +165,22 @@ namespace torch_webgpu::core
         }
     }
 
+#ifdef __EMSCRIPTEN__
+    void Context::initialize()
+#else
     Context::Context()
+#endif
     {
+        const auto started = std::chrono::steady_clock::now();
+#ifdef __EMSCRIPTEN__
+        instance_ = wgpu::CreateInstance();
+#else
         static const auto k_timed_wait_any = wgpu::InstanceFeatureName::TimedWaitAny;
         wgpu::InstanceDescriptor instance_desc{};
         instance_desc.requiredFeatureCount = 1;
         instance_desc.requiredFeatures = &k_timed_wait_any;
         instance_ = wgpu::CreateInstance(&instance_desc);
+#endif
         TORCH_CHECK(instance_, "torch_webgpu: failed to create a WebGPU instance");
 
         // ---- Adapter -------------------------------------------------------
@@ -188,6 +228,7 @@ namespace torch_webgpu::core
 
         // ---- Features ------------------------------------------------------
         std::vector<wgpu::FeatureName> features;
+#ifndef __EMSCRIPTEN__
         auto want = [&](wgpu::FeatureName f) -> bool
         {
             if (adapter_.HasFeature(f))
@@ -233,6 +274,7 @@ namespace torch_webgpu::core
         toggles_desc.enabledToggles = toggles.data();
         toggles_desc.disabledToggleCount = disabled.size();
         toggles_desc.disabledToggles = disabled.data();
+#endif
 
         // ---- Device --------------------------------------------------------
         wgpu::DeviceDescriptor device_desc{};
@@ -246,27 +288,27 @@ namespace torch_webgpu::core
             device_desc.requiredLimits = &adapter_limits;
         device_desc.requiredFeatureCount = features.size();
         device_desc.requiredFeatures = features.data();
+#ifndef __EMSCRIPTEN__
         if (!toggles.empty() || !disabled.empty())
             device_desc.nextInChain = &toggles_desc;
+#endif
 
         device_desc.SetUncapturedErrorCallback(
-            [](const wgpu::Device &, wgpu::ErrorType type, wgpu::StringView message)
+            [](const wgpu::Device &, wgpu::ErrorType type, wgpu::StringView message, Context *ctx)
             {
                 std::string kind = type == wgpu::ErrorType::OutOfMemory ? "out of memory" : type == wgpu::ErrorType::Validation ? "validation error"
                                                                                                                                   : "internal error";
-                Context::get().record_error("WebGPU " + kind + ": " + to_string(message));
-            });
+                ctx->record_error("WebGPU " + kind + ": " + to_string(message));
+            }, this);
         device_desc.SetDeviceLostCallback(
             wgpu::CallbackMode::AllowSpontaneous,
-            [](const wgpu::Device &, wgpu::DeviceLostReason reason, wgpu::StringView message)
+            [](const wgpu::Device &, wgpu::DeviceLostReason reason, wgpu::StringView message, Context *ctx)
             {
-                if (reason == wgpu::DeviceLostReason::Destroyed ||
-                    reason == wgpu::DeviceLostReason::CallbackCancelled)
+                if (reason == wgpu::DeviceLostReason::CallbackCancelled)
                     return;
-                auto &ctx = Context::get();
-                ctx.device_lost_.store(true);
-                ctx.record_error("WebGPU device lost: " + to_string(message));
-            });
+                ctx->device_lost_.store(true);
+                ctx->record_error("WebGPU device lost: " + to_string(message));
+            }, this);
 
         std::string device_error;
         wait(adapter_.RequestDevice(
@@ -283,6 +325,8 @@ namespace torch_webgpu::core
         queue_ = device_.GetQueue();
         TORCH_CHECK(device_.GetLimits(&limits_) == wgpu::Status::Success,
                     "torch_webgpu: failed to query device limits");
+        initialization_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
 
         if (debug_enabled())
         {
@@ -299,6 +343,7 @@ namespace torch_webgpu::core
         auto status = instance_.WaitAny(future, UINT64_MAX);
         TORCH_CHECK(status == wgpu::WaitStatus::Success, "torch_webgpu: WaitAny failed with status ",
                     static_cast<int>(status));
+        completed_waits_.fetch_add(1, std::memory_order_relaxed);
     }
 
     void Context::record_error(std::string msg)
@@ -313,7 +358,7 @@ namespace torch_webgpu::core
 
     void Context::check_errors()
     {
-        if (!has_error_.load(std::memory_order_relaxed))
+        if (!has_error_.load(std::memory_order_relaxed) && !device_lost_.load())
             return;
         std::string msg;
         {

@@ -63,7 +63,11 @@ namespace torch_webgpu::ops
         IndexInfo make_index_info(Tensor self, const c10::List<std::optional<Tensor>> &orig)
         {
             at::native::checkIndexTensorTypes(orig, /*allow_int=*/true);
+#ifdef TORCH_WEBGPU_TORCH_2_7
+            auto indices = at::native::expandTensors(self, orig);
+#else
             auto indices = at::native::expandTensors(self, orig, /*ensure_same_device=*/true);
+#endif
             try
             {
                 indices = at::expand_outplace(indices);
@@ -112,7 +116,11 @@ namespace torch_webgpu::ops
                 ishape.insert(ishape.end(), index.sizes().begin(), index.sizes().end());
                 ishape.insert(ishape.end(), dims_after, 1);
                 Tensor idx = index.scalar_type() == at::kInt ? index.to(at::kLong) : index;
+#ifdef TORCH_WEBGPU_TORCH_2_7
+                info.indices.push_back(idx.to(self.device()).reshape(ishape));
+#else
                 info.indices.push_back(idx.reshape(ishape));
+#endif
             }
             return info;
         }

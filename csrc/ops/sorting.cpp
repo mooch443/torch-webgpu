@@ -153,10 +153,16 @@ namespace torch_webgpu::ops
             return {vals, idxs};
         }
 
+#ifdef TORCH_WEBGPU_TORCH_2_7
+        std::tuple<Tensor &, Tensor &> kthvalue_out_fn(const Tensor &self, int64_t k, int64_t dim, bool keepdim,
+#else
         std::tuple<Tensor &, Tensor &> kthvalue_out_fn(const Tensor &self, c10::SymInt k_s, int64_t dim, bool keepdim,
+#endif
                                                        Tensor &values, Tensor &indices)
         {
+#ifndef TORCH_WEBGPU_TORCH_2_7
             int64_t k = k_s.expect_int();
+#endif
             if (!sortable(self))
                 return WEBGPU_FALLBACK(kthvalue, values)(self, k, dim, keepdim, values, indices);
             int64_t d = at::maybe_wrap_dim(dim, std::max<int64_t>(self.dim(), 1));

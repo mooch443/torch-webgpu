@@ -34,6 +34,22 @@ namespace torch_webgpu::core
         uint64_t size = 0;
     };
 
+    struct HostTransfers
+    {
+        uint64_t uploaded = 0;
+        uint64_t downloaded = 0;
+    };
+
+    // Payload bytes moved by tensor transfers initiated on this caller thread.
+    HostTransfers host_transfers();
+
+    struct StreamTransfers
+    {
+        HostTransfers bytes;
+        double upload_ms = 0;
+        double download_ms = 0;
+    };
+
     class Stream
     {
     public:
@@ -73,6 +89,7 @@ namespace torch_webgpu::core
         size_t pending_dispatches() const { return pending_dispatches_; }
         uint64_t total_dispatches() const { return total_dispatches_; }
         uint64_t total_submits() const { return total_submits_; }
+        StreamTransfers total_transfers() const { return total_transfers_; }
 
         // GPU timing of every dispatch with timestamp queries (needs the
         // timestamp-query feature). While profiling, each dispatch gets its
@@ -97,6 +114,7 @@ namespace torch_webgpu::core
         void raise_index_error_if_set(uint32_t flag);
 
         wgpu::CommandEncoder encoder_;
+        wgpu::Buffer copy_scratch_;
         wgpu::ComputePassEncoder pass_;
         bool pass_open_ = false;
         size_t pending_dispatches_ = 0;
@@ -104,6 +122,7 @@ namespace torch_webgpu::core
         size_t max_batch_;
         uint64_t total_dispatches_ = 0;
         uint64_t total_submits_ = 0;
+        StreamTransfers total_transfers_;
 
         wgpu::Buffer error_flag_;
         bool error_flag_dirty_ = false;

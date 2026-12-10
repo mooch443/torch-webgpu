@@ -17,7 +17,7 @@ namespace torch_webgpu::core
 {
     // Object stored as the DataPtr of every WebGPU storage.
     // Device memory is exposed to PyTorch through *virtual* addresses: each
-    // allocation owns a unique, never-reused range [va, va + capacity), so
+    // live allocation owns a unique range [va, va + capacity), so
     // any pointer into a tensor (data_ptr(), from_blob, DLPack) resolves to
     // its buffer and byte offset. The addresses are never dereferenced.
     struct Allocation

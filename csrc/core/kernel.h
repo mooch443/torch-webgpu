@@ -34,6 +34,7 @@ namespace torch_webgpu::core
     const Pipeline &get_pipeline(const std::string &source, const char *label = "torch_webgpu kernel");
 
     size_t pipeline_cache_size();
+    double pipeline_build_time_ms();
 
     struct BufferBinding
     {

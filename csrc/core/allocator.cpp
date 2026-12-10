@@ -6,6 +6,7 @@
 #include <c10/util/Exception.h>
 
 #include <map>
+#include <memory>
 #include <mutex>
 
 namespace torch_webgpu::core
@@ -107,12 +108,13 @@ namespace torch_webgpu::core
                     size_t limit = cap <= kSmallLimit ? cap * 2 : cap + cap / 4;
                     if (it != pool_.end() && it->first <= limit)
                     {
-                        auto *a = new Allocation{std::move(it->second), size, it->first};
+                        auto a = std::make_unique<Allocation>(Allocation{nullptr, size, it->first});
+                        register_va(a.get());
+                        a->buffer = std::move(it->second);
                         pool_.erase(it);
                         stats_.num_cache_hits++;
                         on_alloc(a->capacity);
-                        register_va(a);
-                        return a;
+                        return a.release();
                     }
                 }
 
@@ -136,12 +138,12 @@ namespace torch_webgpu::core
                                      s.allocated_bytes, " bytes allocated, ", s.reserved_bytes, " bytes reserved)");
                 }
                 std::lock_guard<std::mutex> g(mutex_);
+                auto a = std::make_unique<Allocation>(Allocation{std::move(buffer), size, cap});
+                register_va(a.get());
                 stats_.num_allocs++;
                 stats_.reserved_bytes += static_cast<int64_t>(cap);
-                auto *a = new Allocation{std::move(buffer), size, cap};
                 on_alloc(cap);
-                register_va(a);
-                return a;
+                return a.release();
             }
 
             wgpu::Buffer create(size_t cap)
@@ -168,8 +170,22 @@ namespace torch_webgpu::core
             // one-past-the-end pointers never alias the next allocation.
             void register_va(Allocation *a)
             {
+#ifdef __wasm32__
+                const auto span = [](uint64_t capacity) { return (capacity + 2 * 256 - 1) / 256 * 256; };
+                uint64_t base = 1 << 16;
+                for (auto [address, allocation] : live_)
+                {
+                    if (base + span(a->capacity) <= address)
+                        break;
+                    base = address + span(allocation->capacity);
+                }
+                TORCH_CHECK_WITH(OutOfMemoryError, base + span(a->capacity) <= UINTPTR_MAX,
+                                 "torch_webgpu: wasm32 device address space exhausted for ", a->capacity, " bytes");
+                a->va = base;
+#else
                 a->va = next_va_;
                 next_va_ += (a->capacity + 2 * 256 - 1) / 256 * 256;
+#endif
                 live_.emplace(a->va, a);
             }
 
@@ -193,7 +209,9 @@ namespace torch_webgpu::core
             std::mutex mutex_;
             std::multimap<size_t, wgpu::Buffer> pool_;
             std::map<uintptr_t, Allocation *> live_; // va -> live allocation
+#ifndef __wasm32__
             uintptr_t next_va_ = uintptr_t(1) << 40;   // well clear of 0 / small integers
+#endif
             MemoryStats stats_;
         };
     }

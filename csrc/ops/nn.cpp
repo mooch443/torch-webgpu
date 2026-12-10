@@ -268,9 +268,9 @@ namespace torch_webgpu::ops
                 gi = (r * (gw_ - mg - xhat * mgx)).reshape(input.sizes()).to(input.scalar_type());
             }
             if (mask[1] && has_w)
-                gw = (g * xhat).sum({0, 3}).reshape({C}).to(weight->scalar_type());
+                gw = (g * xhat).sum(at::IntArrayRef{0, 3}).reshape({C}).to(weight->scalar_type());
             if (mask[2] && has_w)
-                gb = g.sum({0, 3}).reshape({C}).to(weight->scalar_type());
+                gb = g.sum(at::IntArrayRef{0, 3}).reshape({C}).to(weight->scalar_type());
             return {gi, gw, gb};
         }
 
