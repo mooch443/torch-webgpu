@@ -11,6 +11,7 @@
 #include <c10/util/Exception.h>
 
 #include <sstream>
+#include <string_view>
 
 namespace torch_webgpu::kernels
 {
@@ -84,6 +85,81 @@ namespace torch_webgpu::kernels
             }
         }
 
+        bool needs_scatter_lists(c10::ScalarType dtype, ScatterMode mode)
+        {
+#ifdef __EMSCRIPTEN__
+            if (mode == ScatterMode::Assign ||
+                (mode == ScatterMode::Add && (dtype == c10::kInt || dtype == c10::kLong)))
+                return false;
+
+            static const bool needs_lists = []
+            {
+                try
+                {
+                    core::get_pipeline(R"wgsl(
+@group(0) @binding(0) var<storage, read_write> cell: atomic<u32>;
+@compute @workgroup_size(1)
+fn main() {
+    let old = atomicLoad(&cell);
+    if (!atomicCompareExchangeWeak(&cell, old, old + 1u).exchanged) {
+        atomicAdd(&cell, 1u);
+    }
+}
+)wgsl", "scatter_compare_exchange_probe");
+                    return false;
+                }
+                catch (const c10::Error &error)
+                {
+                    // Older WebKit versions emit a Metal result struct with a
+                    // thread-qualified field when compiling compare-exchange.
+                    if (std::string_view(error.what()).find("field may not be qualified with an address space") != std::string_view::npos)
+                        return true;
+                    throw;
+                }
+            }();
+            return needs_lists;
+#else
+            return false;
+#endif
+        }
+
+        // Each update gets a three-word node: next node, lane shift, value.
+        constexpr uint64_t kScatterNodeBytes = 3 * sizeof(uint32_t);
+
+        std::string scatter_apply_source(c10::ScalarType dtype, ScatterMode mode)
+        {
+            const auto ct = wgsl::compute_type(dtype);
+            const auto mask = c10::elementSize(dtype) == 4 ? "0xffffffffu"
+                            : c10::elementSize(dtype) == 2 ? "0xffffu" : "0xffu";
+            std::ostringstream s;
+            s << wgsl::prelude() << math_wgsl()
+              << "struct Params { words: u32, row_stride: u32, start: u32, pad: u32 };\n"
+              << "@group(0) @binding(0) var<storage, read_write> dst: array<u32>;\n"
+              << "@group(0) @binding(1) var<storage, read> scratch: array<u32>;\n"
+              << "@group(0) @binding(2) var<uniform> P: Params;\n"
+              << "@compute @workgroup_size(" << kWG << ")\n"
+              << "fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+              << "    let w = gid.x + gid.y * P.row_stride;\n"
+              << "    if (w >= P.words) { return; }\n"
+              << "    var node = scratch[w];\n"
+              << "    if (node == 0u) { return; }\n"
+              << "    let mask = " << mask << ";\n"
+              << "    var word = dst[P.start + w];\n"
+              << "    loop {\n"
+              << "        let sh = scratch[node + 1u];\n"
+              << "        let cur = " << lane_decode(dtype, "((word >> sh) & mask)") << ";\n"
+              << "        let bits = scratch[node + 2u];\n"
+              << "        let v = " << (ct == wgsl::CT::Bool ? "(bits != 0u)" : std::string("bitcast<") + wgsl::type_name(ct) + ">(bits)") << ";\n"
+              << "        let nv = " << combine_expr(mode, ct) << ";\n"
+              << "        word = (word & ~(mask << sh)) | ((" << lane_encode(dtype, "nv") << " & mask) << sh);\n"
+              << "        node = scratch[node];\n"
+              << "        if (node == 0u) { break; }\n"
+              << "    }\n"
+              << "    dst[P.start + w] = word;\n"
+              << "}\n";
+            return s.str();
+        }
+
         // Atomic read-modify-write of element i via compare-exchange on the
         // containing 32-bit word (works for every dtype up to 4 bytes).
         std::string rmw_fn(const std::string &var, c10::ScalarType t, ScatterMode mode)
@@ -128,7 +204,7 @@ namespace torch_webgpu::kernels
 
         void launch_index(at::TensorIteratorBase &iter, at::IntArrayRef sizes, at::IntArrayRef strides, bool scatter,
                           ScatterMode mode, bool wrap, const std::vector<int64_t> &extent,
-                          const std::vector<int64_t> &shift, int64_t lo, int64_t hi)
+                          const std::vector<int64_t> &shift, int64_t lo, int64_t hi, bool use_lists)
         {
             const int nidx = iter.ntensors() - 2;
             TORCH_CHECK(nidx >= 0 && nidx <= 16, "torch_webgpu: too many index tensors");
@@ -144,9 +220,30 @@ namespace torch_webgpu::kernels
                 flag_b = static_cast<int>(L.bindings.size());
                 L.bindings.push_back({flag.Get(), flag, true, true});
             }
-            L.extra_words = 2 * nidx + 2; // sizes, strides, then the chunk [lo, hi) of index dim 0
+            // Sizes, strides, then the chunk [lo, hi) of index dim 0.
+            L.extra_words = 2 * nidx + 2;
 
             const auto t0 = L.ops[0].dtype, t1 = L.ops[1].dtype;
+            IterBinding destination;
+            int scratch_binding = -1;
+            if (use_lists)
+            {
+                L.extra_words += 2; // first word and size of the destination tile
+                scratch_binding = L.ops[0].binding;
+                destination = L.bindings[scratch_binding];
+                for (int k = 1; k < L.ntensors; ++k)
+                {
+                    if (L.ops[k].binding == scratch_binding)
+                    {
+                        scratch_binding = static_cast<int>(L.bindings.size());
+                        L.bindings.push_back({});
+                        break;
+                    }
+                }
+                // Reserve the scratch slot in the shader. Each tile supplies
+                // its own buffer when the recording and apply passes launch.
+                L.bindings[scratch_binding] = {nullptr, nullptr, true, true};
+            }
             if (!rmw)
             {
                 TORCH_CHECK(c10::elementSize(t0) == c10::elementSize(t1),
@@ -163,6 +260,8 @@ namespace torch_webgpu::kernels
             key += char('0' + int(mode));
             key += std::to_string(nidx);
             key += wrap ? 'w' : '-';
+            if (use_lists)
+                key += "|lists" + std::to_string(scratch_binding);
             key += '|';
             L.write_key(key);
 
@@ -183,7 +282,8 @@ namespace torch_webgpu::kernels
                 }
                 else
                 {
-                    s << rmw_fn(L.buffer_var(0), t0, mode);
+                    if (!use_lists)
+                        s << rmw_fn(L.buffer_var(0), t0, mode);
                     s << wgsl::load_fn("ld1", L.buffer_var(1), t1, L.atomic(1));
                 }
                 for (int j = 0; j < nidx; ++j)
@@ -228,6 +328,24 @@ namespace torch_webgpu::kernels
                     s << "    st0(o0, ld1(o1 + ioff));\n";
                 else if (!rmw)
                     s << "    st0(o0 + ioff, ld1(o1));\n";
+                else if (use_lists)
+                {
+                    const auto ct = wgsl::compute_type(t0);
+                    const auto lanes = 4 / c10::elementSize(t0);
+                    const int start = L.extra_words - 2, count = L.extra_words - 1;
+                    const std::string scratch = "buf" + std::to_string(scratch_binding);
+                    s << "    let word = (o0 + ioff) / " << lanes << "u;\n"
+                      << "    let start = P.extra[" << start / 4 << "][" << start % 4 << "];\n"
+                      << "    let count = P.extra[" << count / 4 << "][" << count % 4 << "];\n"
+                      << "    if (word < start || word - start >= count) { return; }\n"
+                      << "    let v = " << wgsl::convert("ld1(o1)", wgsl::compute_type(t1), ct) << ";\n"
+                      << "    let node = count + i * 3u;\n"
+                      << "    let next = atomicExchange(&" << scratch << "[word - start], node);\n"
+                      << "    atomicStore(&" << scratch << "[node], next);\n"
+                      << "    atomicStore(&" << scratch << "[node + 1u], ((o0 + ioff) % " << lanes << "u) * " << 8 * es0 << "u);\n"
+                      << "    atomicStore(&" << scratch << "[node + 2u], "
+                      << (ct == wgsl::CT::Bool ? "select(0u, 1u, v)" : "bitcast<u32>(v)") << ");\n";
+                }
                 else
                     s << "    rmw0(o0 + ioff, "
                       << wgsl::convert("ld1(o1)", wgsl::compute_type(t1), wgsl::compute_type(t0)) << ");\n";
@@ -244,9 +362,48 @@ namespace torch_webgpu::kernels
                 extra.push_back(checked_u32(v, "index stride"));
             extra.push_back(checked_u32(lo, "index chunk"));
             extra.push_back(checked_u32(hi, "index chunk"));
-            core::Params p;
-            L.fill_params(p, grid.row_stride, extra);
-            core::launch(pipeline, L.buffers(), p.data(), p.size(), grid);
+            if (!use_lists)
+            {
+                core::Params p;
+                L.fill_params(p, grid.row_stride, extra);
+                core::launch(pipeline, L.buffers(), p.data(), p.size(), grid);
+                return;
+            }
+
+            // Publish one linked list per destination word, then apply its
+            // updates from one invocation. Separate dispatches order the node
+            // writes before the apply pass reads them. No GPU thread spins.
+            const auto &apply = core::get_pipeline("scatter_apply|" + std::to_string(int(t0)) + "|" + std::to_string(int(mode)),
+                                                  [&] { return scatter_apply_source(t0, mode); }, "index_scatter_apply");
+            const uint64_t nodes_bytes = uint64_t(L.numel) * kScatterNodeBytes;
+            const uint64_t tile_words = (core::max_binding_size() - nodes_bytes) / sizeof(uint32_t);
+            const uint64_t total_words = destination.size / sizeof(uint32_t);
+            TORCH_INTERNAL_ASSERT(tile_words > 0 && total_words > 0);
+            extra.resize(L.extra_words);
+            auto &ctx = core::Context::get();
+            for (uint64_t start = 0; start < total_words; start += tile_words)
+            {
+                const auto words = static_cast<uint32_t>(std::min(tile_words, total_words - start));
+                wgpu::BufferDescriptor desc{};
+                desc.label = "torch_webgpu scatter lists";
+                desc.size = nodes_bytes + uint64_t(words) * sizeof(uint32_t);
+                desc.usage = wgpu::BufferUsage::Storage;
+                auto scratch = ctx.device().CreateBuffer(&desc);
+                TORCH_CHECK(scratch, "torch_webgpu: could not allocate ", desc.size, " bytes of scatter scratch");
+                auto record_buffers = L.buffers();
+                record_buffers[scratch_binding] = {scratch, 0, desc.size};
+                extra[L.extra_words - 2] = checked_u32(start, "scatter tile offset");
+                extra[L.extra_words - 1] = words;
+                core::Params record_params;
+                L.fill_params(record_params, grid.row_stride, extra);
+                core::launch(pipeline, record_buffers, record_params.data(), record_params.size(), grid);
+
+                const auto apply_grid = core::grid_1d(words, kWG);
+                core::Params apply_params;
+                apply_params.u32(words).u32(apply_grid.row_stride).u32(extra[L.extra_words - 2]).u32(0);
+                core::launch(apply, {{destination.buffer, destination.offset, destination.size}, {scratch, 0, desc.size}},
+                             apply_params.data(), apply_params.size(), apply_grid);
+            }
         }
 
         void run(at::TensorIteratorBase &iter, at::IntArrayRef sizes, at::IntArrayRef strides, bool scatter, ScatterMode mode,
@@ -258,6 +415,8 @@ namespace torch_webgpu::kernels
             // restrided to 0 in the indexed dims: its bound range must also
             // span every position an index can reach.
             const int indexed = scatter ? 0 : 1;
+            const bool use_lists = scatter && needs_scatter_lists(iter.dtype(0), mode);
+            const int64_t max_numel = use_lists ? core::max_binding_size() / (2 * kScatterNodeBytes) : INT64_MAX;
             const int64_t esize = static_cast<int64_t>(c10::elementSize(iter.dtype(indexed)));
             int64_t rest = 0; // reach of index dims 1.. (bytes)
             for (size_t j = 1; j < sizes.size(); ++j)
@@ -271,8 +430,8 @@ namespace torch_webgpu::kernels
                 shift[indexed] = lo * row;
                 for_each_fitting(
                     iter, [&](at::TensorIteratorBase &sub)
-                    { launch_index(sub, sizes, strides, scatter, mode, wrap, extent, shift, lo, hi); },
-                    extent);
+                    { launch_index(sub, sizes, strides, scatter, mode, wrap, extent, shift, lo, hi, use_lists); },
+                    extent, max_numel);
             };
             extent[indexed] = (n0 - 1) * row + rest;
             const uint64_t limit = core::Context::get().limits().maxStorageBufferBindingSize;

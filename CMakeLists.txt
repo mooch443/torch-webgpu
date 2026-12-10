@@ -37,7 +37,10 @@ target_include_directories(torch_webgpu_wasm INTERFACE wasm/include)
 target_compile_options(torch_webgpu_wasm INTERFACE -pthread -fexceptions)
 target_link_libraries(torch_webgpu_wasm INTERFACE "$<LINK_LIBRARY:WHOLE_ARCHIVE,torch_webgpu_wasm_archive>")
 target_link_options(torch_webgpu_wasm INTERFACE -pthread -fexceptions --use-port=emdawnwebgpu
-    "LINKER:--wrap=wgpuInstanceWaitAny")
+    "LINKER:--wrap=wgpuInstanceWaitAny" "LINKER:--wrap=wgpuQueueWriteBuffer"
+    "SHELL:--js-library \"${CMAKE_CURRENT_SOURCE_DIR}/wasm/webgpu-upload.js\"")
+set_property(TARGET torch_webgpu_wasm APPEND PROPERTY INTERFACE_LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/wasm/webgpu-upload.js")
 
 set(proxy_list "${CMAKE_CURRENT_SOURCE_DIR}/wasm/webgpu-proxy.inc")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${proxy_list}")

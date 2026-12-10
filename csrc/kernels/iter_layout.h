@@ -98,9 +98,10 @@ namespace torch_webgpu::kernels
     // Calls f on sub-iterators that each fit the device (splitting the
     // largest dimension as needed), covering the whole iteration.
     template <class F>
-    void for_each_fitting(at::TensorIteratorBase &iter, F &&f, const std::vector<int64_t> &extra_extent = {})
+    void for_each_fitting(at::TensorIteratorBase &iter, F &&f, const std::vector<int64_t> &extra_extent = {},
+                          int64_t max_numel = INT64_MAX)
     {
-        if (iter_fits_device(iter, extra_extent))
+        if (iter.numel() <= max_numel && iter_fits_device(iter, extra_extent))
         {
             f(iter);
             return;
@@ -111,7 +112,7 @@ namespace torch_webgpu::kernels
         {
             auto it = std::move(stack.back());
             stack.pop_back();
-            if (iter_fits_device(*it, extra_extent))
+            if (it->numel() <= max_numel && iter_fits_device(*it, extra_extent))
             {
                 f(*it);
                 continue;

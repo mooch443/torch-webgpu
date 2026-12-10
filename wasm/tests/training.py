@@ -47,6 +47,20 @@ def check_optimizer(optimizer_type):
                                        msg=lambda error: f"{optimizer_type.__name__}, iteration {iteration}, {name} parameter\n{error}")
 
 
+def check_scatter_add(dtype):
+    initial = torch.tensor([4, 9, 12, 3], dtype=dtype)
+    values = torch.tensor([5, -2, 6, 8, 1, -3], dtype=dtype)
+    indices = torch.tensor([1, 0, 1, 2, 0, 1])
+    gpu_values = values.to("webgpu:0")
+    gpu_indices = indices.to("webgpu:0")
+    result = initial.to("webgpu:0")
+
+    before = torch.webgpu.runtime_stats()["dispatches"]
+    result.scatter_add_(0, gpu_indices, gpu_values)
+    assert torch.webgpu.runtime_stats()["dispatches"] > before
+    torch.testing.assert_close(result.cpu(), torch.tensor([3, 17, 20, 3], dtype=dtype))
+
+
 def check_same_buffer_copy():
     values = torch.tensor([2., 4., 8., 16., 0., 0., 0., 0.], device="webgpu:0")
     values[4:].copy_(values[:4])
@@ -79,6 +93,9 @@ with torch.webgpu.device("webgpu:0"):
     torch.testing.assert_close(result.cpu(), left @ right)
     assert torch.webgpu.runtime_stats()["dispatches"] > before
 check_same_buffer_copy()
+check_scatter_add(torch.float32)
+check_scatter_add(torch.int16)
+print("WebGPU scatter-add passed for FP32 and packed int16", flush=True)
 before = torch.webgpu.runtime_stats()["dispatches"]
 check_optimizer(torch.optim.Adam)
 check_optimizer(torch.optim.AdamW)

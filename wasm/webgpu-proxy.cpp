@@ -152,6 +152,13 @@ bool torch_webgpu::wasm::start_worker(bool reject_adapter) {
 #undef TORCH_WEBGPU_PROXY
 #undef TORCH_WEBGPU_PROXY_FUTURE
 
+extern "C" void torch_webgpu_write_buffer(WGPUQueue, WGPUBuffer, uint64_t, const void*, size_t);
+
+extern "C" void __wrap_wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer, uint64_t offset,
+                                            const void* data, size_t size) {
+    on_browser([&] { torch_webgpu_write_buffer(queue, buffer, offset, data, size); });
+}
+
 extern "C" WGPUWaitStatus __wrap_wgpuInstanceWaitAny(WGPUInstance, size_t count,
                                                    WGPUFutureWaitInfo* futures, uint64_t) {
     // torch-webgpu waits on futures from the blocking requests above.

@@ -84,9 +84,6 @@ TORCH_WEBGPU_PROXY(void, wgpuDevicePushErrorScope,
 TORCH_WEBGPU_PROXY(void, wgpuQueueSubmit,
     (WGPUQueue queue, size_t commandCount, WGPUCommandBuffer const * commands),
     (queue, commandCount, commands))
-TORCH_WEBGPU_PROXY(void, wgpuQueueWriteBuffer,
-    (WGPUQueue queue, WGPUBuffer buffer, uint64_t bufferOffset, void const * data, size_t size),
-    (queue, buffer, bufferOffset, data, size))
 TORCH_WEBGPU_PROXY(void, wgpuAdapterRelease,
     (WGPUAdapter adapter),
     (adapter))

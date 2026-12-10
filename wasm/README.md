@@ -47,7 +47,10 @@ if torch.webgpu.is_available():
 ```
 
 The import installs `torch.webgpu` and claims the process's `PrivateUse1`
-device slot. Adapter initialization is lazy. Set
+device slot. Adapter initialization is lazy. Browsers that reject growable
+upload views receive a fixed-size copy of those views. On WebKit versions
+that cannot compile storage compare-exchange, indexed reductions use two GPU
+passes that group writes by destination word and then apply them. Set
 `TORCH_WEBGPU_DISABLE_CPU_FALLBACK=1` before using the device to require a
 native kernel for every operation.
 
@@ -66,5 +69,7 @@ before starting CPython.
 Serve the generated files over localhost with COOP and COEP headers. Open
 the HTML page in a WebGPU browser and check the page's output for
 `WebGPU browser test passed`. The test checks device registration,
-matmul and readback, Adam and AdamW parity, and buffer reuse with CPU
-fallback disabled.
+matmul and readback, repeated-index scatter-add for FP32 and packed int16,
+Adam and AdamW parity, and buffer reuse with CPU fallback disabled. Set
+`-sGROWABLE_ARRAYBUFFERS=2` at link time to exercise uploads from growable
+Wasm memory on browsers that provide that API.
