@@ -110,6 +110,8 @@ WGPUFuture on_browser(Info& info, Call call) {
 
 } // namespace
 
+extern "C" void torch_webgpu_bound_requests();
+
 bool torch_webgpu::wasm::start_worker(bool reject_adapter) {
     std::lock_guard lock(start_mutex);
     if (gpu_thread.load())
@@ -119,6 +121,7 @@ bool torch_webgpu::wasm::start_worker(bool reject_adapter) {
     pthread_t owner;
     static int adapter_fixture = 1;
     if (pthread_create(&owner, nullptr, [](void* fixture) -> void* {
+            torch_webgpu_bound_requests();
             if (fixture)
                 EM_ASM({
                     if (navigator['gpu'])

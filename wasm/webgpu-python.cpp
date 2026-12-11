@@ -206,7 +206,23 @@ PyObject* set_rng_state(PyObject*, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+#ifdef TORCH_WEBGPU_DIAGNOSTICS
+PyObject* destroy_test_device(PyObject*, PyObject*) {
+    try {
+        ReleaseGIL release;
+        torch_webgpu::core::Context::get().device().Destroy();
+    } catch (const std::exception& error) {
+        PyErr_SetString(PyExc_RuntimeError, error.what());
+        return nullptr;
+    }
+    Py_RETURN_NONE;
+}
+#endif
+
 PyMethodDef methods[] = {
+#ifdef TORCH_WEBGPU_DIAGNOSTICS
+    {"_destroy_test_device", destroy_test_device, METH_NOARGS, "Destroy the current browser device for a device-loss regression."},
+#endif
     {"is_available", is_available, METH_NOARGS, "Return whether a WebGPU device is available."},
     {"device_count", device_count, METH_NOARGS, "Return the number of WebGPU devices exposed to PyTorch."},
     {"current_device", current_device, METH_NOARGS, "Return the WebGPU device index."},
