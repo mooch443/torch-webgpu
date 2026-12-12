@@ -38,7 +38,10 @@ namespace torch_webgpu::core
     Stream::Stream()
     {
         auto &ctx = Context::get();
-        max_batch_ = env_size("TORCH_WEBGPU_MAX_BATCH", 128);
+        max_batch_ = std::max<size_t>(env_size("TORCH_WEBGPU_MAX_BATCH", 128), 1);
+#ifndef __EMSCRIPTEN__
+        min_batch_ = std::min(std::max<size_t>(env_size("TORCH_WEBGPU_MIN_BATCH", 16), 1), max_batch_);
+#endif
         uniform_align_ = std::max<size_t>(ctx.limits().minUniformBufferOffsetAlignment, 16);
         arena_capacity_ = align_up(env_size("TORCH_WEBGPU_UNIFORM_ARENA", 1 << 20), uniform_align_);
         arena_host_.resize(arena_capacity_);
@@ -166,7 +169,11 @@ namespace torch_webgpu::core
         ++pending_dispatches_;
         ++pending_commands_;
         ++total_dispatches_;
-        if (pending_dispatches_ >= max_batch_)
+        bool submit = pending_dispatches_ >= max_batch_;
+#ifndef __EMSCRIPTEN__
+        submit = submit || (pending_dispatches_ % min_batch_ == 0 && gpu_idle());
+#endif
+        if (submit)
             flush_locked();
     }
 
@@ -367,6 +374,18 @@ namespace torch_webgpu::core
         return out;
     }
 
+#ifndef __EMSCRIPTEN__
+    bool Stream::gpu_idle()
+    {
+        if (!submit_pending_)
+            return true;
+        // A zero timeout polls without blocking.
+        if (Context::get().instance().WaitAny(last_submit_, 0) == wgpu::WaitStatus::Success)
+            submit_pending_ = false;
+        return !submit_pending_;
+    }
+#endif
+
     void Stream::flush_locked()
     {
         auto &ctx = Context::get();
@@ -387,6 +406,12 @@ namespace torch_webgpu::core
         wgpu::CommandBuffer cb = encoder().Finish();
         encoder_ = nullptr;
         ctx.queue().Submit(1, &cb);
+#ifndef __EMSCRIPTEN__
+        // The browser proxy waits for WaitAnyOnly callbacks during submission.
+        last_submit_ = ctx.queue().OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
+                                                       [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+        submit_pending_ = true;
+#endif
         pending_dispatches_ = 0;
         pending_commands_ = 0;
         ++total_submits_;
@@ -409,6 +434,9 @@ namespace torch_webgpu::core
         ctx.wait(ctx.queue().OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
                                                  [&](wgpu::QueueWorkDoneStatus status, wgpu::StringView)
                                                  { result = status; }));
+#ifndef __EMSCRIPTEN__
+        submit_pending_ = false;
+#endif
         ctx.check_errors();
         TORCH_CHECK(result == wgpu::QueueWorkDoneStatus::Success, "torch_webgpu: queue synchronization failed");
         if (error_flag_dirty_)

@@ -67,6 +67,54 @@ def check_same_buffer_copy():
     torch.testing.assert_close(values.cpu(), torch.tensor([2., 4., 8., 16., 2., 4., 8., 16.]))
 
 
+def check_concatenation():
+    left = torch.arange(24, dtype=torch.float16).reshape(4, 6).T
+    right = left[:, :2]
+    expected = torch.cat((left, right), dim=1)
+    gpu_left, gpu_right = left.to("webgpu"), right.to("webgpu")
+    before = torch.webgpu.runtime_stats()["dispatches"]
+    result = torch.cat((gpu_left, gpu_right), dim=1)
+    assert torch.webgpu.runtime_stats()["dispatches"] - before == 1
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    output_storage = torch.zeros(6, 12, dtype=torch.float16, device="webgpu")
+    torch.cat((gpu_left, gpu_right), dim=1, out=output_storage[:, ::2])
+    torch.testing.assert_close(output_storage[:, ::2].cpu(), expected, rtol=0, atol=0)
+    assert not output_storage[:, 1::2].cpu().any()
+
+
+def check_attention_and_half_matmul():
+    torch.manual_seed(127)
+    query = torch.randn(1, 2, 33, 32)
+    key = torch.randn(1, 2, 47, 32)
+    value = torch.randn(1, 2, 47, 16)
+    attention = nn.functional.scaled_dot_product_attention
+    expected = attention(query, key, value, is_causal=True)
+    result = attention(query.to("webgpu"), key.to("webgpu"), value.to("webgpu"), is_causal=True)
+    torch.testing.assert_close(result.cpu(), expected, rtol=2e-4, atol=2e-5)
+
+    inputs = torch.randn(2, 32).half()
+    weights = torch.randn(32, 48).half()
+    result = inputs.to("webgpu") @ weights.to("webgpu")
+    torch.testing.assert_close(result.cpu(), (inputs.float() @ weights.float()).half(), rtol=1e-3, atol=1e-3)
+
+
+def check_long_rows():
+    values = torch.zeros(9000, dtype=torch.float16)
+    values[:1024] = 128
+    values[1024:2048] = -128
+    gpu = values.to("webgpu")
+    torch.testing.assert_close(gpu.cumsum(0).cpu(), values.cumsum(0), atol=0, rtol=0)
+    assert gpu.cumsum(0)[2047].cpu() == 0
+
+    logits = torch.linspace(-10, 10, 20000)
+    gpu = logits.to("webgpu")
+    torch.testing.assert_close(gpu.log_softmax(0).cpu(), logits.log_softmax(0), rtol=1e-5, atol=1e-5)
+    selected, indices = gpu.topk(16)
+    expected, expected_indices = logits.topk(16)
+    torch.testing.assert_close(selected.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(indices.cpu(), expected_indices)
+
+
 def check_buffer_reuse():
     before = torch.webgpu.memory_stats()["allocated_bytes"]
     for _ in range(2):
@@ -96,6 +144,10 @@ check_same_buffer_copy()
 check_scatter_add(torch.float32)
 check_scatter_add(torch.int16)
 print("WebGPU scatter-add passed for FP32 and packed int16", flush=True)
+check_concatenation()
+check_attention_and_half_matmul()
+check_long_rows()
+print("WebGPU concatenation, attention, half matmul and long-row operations passed", flush=True)
 before = torch.webgpu.runtime_stats()["dispatches"]
 check_optimizer(torch.optim.Adam)
 check_optimizer(torch.optim.AdamW)

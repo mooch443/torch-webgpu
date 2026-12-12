@@ -119,10 +119,12 @@ def register() -> None:
             strip_repeat_kv(gm)
             if os.environ.get("TORCH_WEBGPU_NO_LINEAR_FUSION") != "1":
                 fuse_parallel_linears(gm)
-                fuse_gemv_prologues(gm)
+                if os.environ.get("TORCH_WEBGPU_NO_PROLOGUE_FUSION") != "1":
+                    fuse_gemv_prologues(gm)
 
         def uuid(self) -> Any:
-            return _backend_hash() + os.environ.get("TORCH_WEBGPU_NO_LINEAR_FUSION", "")
+            return (_backend_hash() + os.environ.get("TORCH_WEBGPU_NO_LINEAR_FUSION", "")
+                    + os.environ.get("TORCH_WEBGPU_NO_PROLOGUE_FUSION", ""))
 
     _fallback_unsupported_dtypes()
 
@@ -142,6 +144,62 @@ def register() -> None:
     register_interface_for_device("webgpu", WebGPUInterface)
     register_device_op_overrides("webgpu", WebGPUDeviceOpOverrides())
     register_backend_for_device("webgpu", WGSLScheduling, WebGPUWrapperCodegen, device_custom_pass=BackendVersion())
+    _register_fusion_choices()
+
+
+def _register_fusion_choices() -> None:
+    try:
+        from torch._inductor.choices import InductorChoices, register_inductor_choices
+    except ImportError:
+        # Older PyTorch versions use Inductor's built-in fusion choices.
+        return
+
+    class WebGPUChoices(InductorChoices):
+        """Horizontal fusion of small webgpu kernels with little shared data
+        (e.g. a decode step's key and value cache writes): Inductor's
+        shared-data threshold assumes cheap launches, but a dependent
+        WebGPU dispatch costs a few microseconds of GPU time."""
+
+        SMALL = 1 << 16  # elements
+
+        @staticmethod
+        def max_buffers() -> int:
+            # Storage bindings per kernel (one is kept for the error flag).
+            from torch_webgpu import _C
+
+            try:
+                limits = _C._device_info()
+            except RuntimeError:
+                # Inductor may request the cache key for CPU graphs on a host
+                # with no usable WebGPU adapter.
+                return 7
+            return int(limits.get("max_storage_buffers_per_shader_stage", 8)) - 1
+
+        def uuid(self) -> Any:
+            return f"torch_webgpu.WebGPUChoices.v1.{self.max_buffers()}"
+
+        @staticmethod
+        def can_fuse(scheduler, node1, node2, shared_data_score) -> bool:
+            dev = node1.get_device()
+            if dev is not None and dev.type == "webgpu" and \
+                    scheduler.fusion_prevent_too_many_reads_and_writes(node1, node2, WebGPUChoices.max_buffers()):
+                return False
+            return InductorChoices.can_fuse(scheduler, node1, node2, shared_data_score)
+
+        @staticmethod
+        def can_fuse_horizontal(scheduler, node1, node2, shared_data_score) -> bool:
+            try:
+                same_device = all(n.get_device() is not None and n.get_device().type == "webgpu" for n in (node1, node2))
+                # (sizes are sympy expressions; int() fails for symbolic ones)
+                small = node1.group[1] == node2.group[1] and node1.group[1][1] == 1 and \
+                    int(node1.group[1][0]) <= WebGPUChoices.SMALL
+            except (TypeError, AttributeError):
+                same_device = small = False
+            if same_device and small and not node1.is_reduction() and not node2.is_reduction() and shared_data_score > 0:
+                return True
+            return InductorChoices.can_fuse_horizontal(scheduler, node1, node2, shared_data_score)
+
+    register_inductor_choices("torch_webgpu", WebGPUChoices)
 
 
 # Dtypes WGSL kernels can't compute in. Graph nodes reading or writing them

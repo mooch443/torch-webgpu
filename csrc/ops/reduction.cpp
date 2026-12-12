@@ -619,6 +619,26 @@ namespace torch_webgpu::ops
     let s = wg_sum(acc);
     for (var j = lid; j < n; j += 256u) { st0(j, ld0(j) - exp(ld1(j)) * s); })";
 
+        // Few long rows (a vocabulary's logits): one workgroup per row is
+        // serial; composed of parallel (split) reductions instead.
+        bool softmax_long_rows(const Tensor &self, int64_t dim, const Tensor &out, bool log)
+        {
+            if (self.dim() == 0)
+                return false;
+            dim = at::maybe_wrap_dim(dim, self.dim());
+            const int64_t n = self.size(dim);
+            if (n < 16384 || self.numel() / n > 64)
+                return false;
+            Tensor x = self.to(at::kFloat);
+            Tensor m = x.amax(dim, true);
+            Tensor z = x - m;
+            Tensor s = z.exp().sum(dim, true);
+            out.copy_(log ? z - s.log() : z.exp() / s);
+            return true;
+        }
+        bool softmax_long(const Tensor &self, int64_t dim, const Tensor &out) { return softmax_long_rows(self, dim, out, false); }
+        bool log_softmax_long(const Tensor &self, int64_t dim, const Tensor &out) { return softmax_long_rows(self, dim, out, true); }
+
 #define WG_SOFTMAX(ID, META, BODY, FB_F, FB_O)                                                          \
     Tensor ID##_fn(const Tensor &self, int64_t dim, bool half_to_float)                                 \
     {                                                                                                   \
@@ -631,7 +651,8 @@ namespace torch_webgpu::ops
             kernels::run_rows({self.reshape({1})}, {op.outputs_[0].reshape({1})}, {}, 0, RowOp{#ID, BODY});    \
             return std::move(op.outputs_[0]);                                                           \
         }                                                                                               \
-        kernels::run_rows({self}, {op.outputs_[0]}, {}, dim, RowOp{#ID, BODY});                         \
+        if (!ID##_long(self, dim, op.outputs_[0]))                                                      \
+            kernels::run_rows({self}, {op.outputs_[0]}, {}, dim, RowOp{#ID, BODY});                     \
         return std::move(op.outputs_[0]);                                                               \
     }                                                                                                   \
     Tensor &ID##_out_fn(const Tensor &self, int64_t dim, bool half_to_float, Tensor &out)               \
@@ -643,7 +664,7 @@ namespace torch_webgpu::ops
         const Tensor &o = op.maybe_get_output(0);                                                       \
         if (self.dim() == 0)                                                                            \
             kernels::run_rows({self.reshape({1})}, {o.reshape({1})}, {}, 0, RowOp{#ID, BODY});                 \
-        else                                                                                            \
+        else if (!ID##_long(self, dim, o))                                                              \
             kernels::run_rows({self}, {o}, {}, dim, RowOp{#ID, BODY});                                  \
         op.finish();                                                                                    \
         return out;                                                                                     \
@@ -821,17 +842,35 @@ namespace torch_webgpu::ops
         }
 
         // ------------------------------------------------- cumsum/cumprod
-        const char *kScan = R"(
-    var carry = t_zero();
-    for (var t0 = 0u; t0 < n; t0 = t0 + 256u) {
-        let j = t0 + lid;
-        var v = t_zero();
-        if (j < n) { v = ld0(j); }
-        let sc = wg_scan(v);
-        if (j < n) { st0(j, t_add(sc, carry)); }
-        carry = t_add(carry, wg_bcast(sc, 255u));
+        // Each lane scans a contiguous segment of the row: segment totals,
+        // one workgroup scan for the lanes' offsets (exclusive, read from the
+        // neighbour, no subtraction), then the running values are written.
+        // (A workgroup-wide scan per 256 elements made long rows serial:
+        // 200k elements took ~350 us.)
+        std::string scan_body(const char *zero, const char *op, const char *wg_scan)
+        {
+            return std::string(R"(
+    let seg = (n + 255u) / 256u;
+    let b0 = min(lid * seg, n);
+    let b1 = min(b0 + seg, n);
+    var s = )") + zero + R"(;
+    for (var j = b0; j < b1; j = j + 1u) { s = )" + op + R"((s, ld0(j)); }
+    let inc = )" + wg_scan + R"((s);
+    red_f[lid] = inc;
+    workgroupBarrier();
+    var acc = )" + zero + R"(;
+    if (lid > 0u) { acc = red_f[lid - 1u]; }
+    workgroupBarrier();
+    for (var j = b0; j < b1; j = j + 1u) {
+        acc = )" + op + R"((acc, ld0(j));
+        st0(j, acc);
     })";
-        const char *kScanMul = R"(
+        }
+        const std::string kScan = scan_body("t_zero()", "t_add", "wg_scan");
+        const std::string kScanMul = scan_body("t_one()", "t_mul", "wg_scan_mul");
+        // Carry the product across workgroup-sized tiles. A larger independent
+        // segment can overflow or underflow before its incoming product is applied.
+        const std::string kScanFloatMul = R"(
     var carry = t_one();
     for (var t0 = 0u; t0 < n; t0 = t0 + 256u) {
         let j = t0 + lid;
@@ -846,10 +885,41 @@ namespace torch_webgpu::ops
         {
             if (self.numel() == 0)
                 return;
-            CT ct = wgsl::compute_type(out.scalar_type());
+            // Few long rows (e.g. top-p sampling over a vocabulary): one
+            // workgroup per row would be serial, so scan 1024-element chunks
+            // in parallel, scan the chunk totals, and combine.
+            constexpr int64_t CH = 1024;
+            const int64_t n = self.dim() == 0 ? 1 : self.size(dim);
+            const int64_t R = self.numel() / n;
+            const auto dtype = out.scalar_type();
+            const bool float_product = mul && out.is_floating_point();
+            if (!float_product && self.dim() > 0 && n >= 8 * CH && R <= 64 && dtype != at::kBool)
+            {
+                Tensor moved = self.to(dtype).movedim(dim, -1);
+                // FP16/BF16 chunk totals and offsets stay in the kernel's
+                // accumulation type until the final write to the output.
+                if (dtype == at::kHalf || dtype == at::kBFloat16)
+                    moved = moved.to(at::kFloat);
+                const auto moved_sizes = moved.sizes().vec();
+                Tensor x = moved.reshape({R, n});
+                const int64_t C = (n + CH - 1) / CH;
+                if (C * CH != n)
+                    x = at::constant_pad_nd(x, {0, C * CH - n}, mul ? 1 : 0);
+                Tensor v = x.view({R, C, CH});
+                Tensor inner = mul ? v.cumprod(-1) : v.cumsum(-1);
+                Tensor tot = inner.select(-1, CH - 1);
+                Tensor incl = mul ? tot.cumprod(-1) : tot.cumsum(-1);
+                Tensor excl = at::constant_pad_nd(incl.narrow(-1, 0, C - 1), {1, 0}, mul ? 1 : 0);
+                Tensor res = mul ? inner * excl.unsqueeze(-1) : inner + excl.unsqueeze(-1);
+                res = res.view({R, C * CH}).narrow(-1, 0, n).reshape(moved_sizes).movedim(-1, dim);
+                out.copy_(res);
+                return;
+            }
+            CT ct = wgsl::compute_type(dtype);
             if (ct == CT::Bool)
                 ct = CT::I32;
-            RowOp op{mul ? "cumprod" : "cumsum", mul ? kScanMul : kScan, {}, ct};
+            const auto &body = float_product ? kScanFloatMul : (mul ? kScanMul : kScan);
+            RowOp op{mul ? "cumprod" : "cumsum", body, {}, ct};
             if (self.dim() == 0)
                 kernels::run_rows({self.reshape({1})}, {out.reshape({1})}, {}, 0, op);
             else
